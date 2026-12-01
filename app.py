@@ -921,6 +921,34 @@ def jd_pt_html_redirect(base_url: str, raw: str) -> str:
     return ""
 
 
+def extract_jd_h5_risk_url(final_url: str, raw: str) -> str:
+    payload = parse_jsonish(raw)
+    if payload:
+        candidate = nested_string(
+            payload, ("ACRJUrl", "acrjUrl", "riskUrl", "risk_url", "verifyUrl", "verify_url", "url")
+        )
+        if candidate and candidate.startswith("https://") and jd_pt_allowed_redirect(candidate):
+            return candidate
+    text = html.unescape(str(raw or ""))
+    for m in re.finditer(r"https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", text):
+        u = m.group(0).rstrip("\"',;)>")
+        u_low = u.lower()
+        if jd_pt_allowed_redirect(u) and any(
+            kw in u_low
+            for kw in ("risk", "verify", "safe.jd.com", "cfe.m.jd.com", "msc.jd.com", "second_verify", "authcode", "tmauth")
+        ):
+            return u
+    if final_url and jd_pt_allowed_redirect(final_url):
+        parsed = urllib.parse.urlparse(final_url)
+        host_path = ((parsed.hostname or "") + (parsed.path or "")).lower()
+        if any(
+            kw in host_path
+            for kw in ("safe.jd.com", "cfe.m.jd.com", "verify.jd.com", "msc.jd.com", "risk", "verify", "second_verify", "authcode")
+        ):
+            return final_url
+    return ""
+
+
 def exchange_pt_cookie(
     yyb_server: str,
     ref: str,
@@ -965,12 +993,14 @@ def exchange_pt_cookie(
     current = urllib.parse.urlunparse(callback)
 
     last_status = 0
+    last_raw = ""
     for hop in range(8):
         if not jd_pt_allowed_redirect(current):
             raise RuntimeError("JD PT 刷新跳转超出允许的京东域名")
         last_status, response_headers, raw = request_text(
             "GET", current, headers=jd_pt_headers(), opener=session
         )
+        last_raw = raw
         if JD_DEBUG:
             hop_path = urllib.parse.urlparse(current).path
             _diag(f"  PT跳转[{hop}] {hop_path} -> HTTP {last_status}")
@@ -991,13 +1021,17 @@ def exchange_pt_cookie(
         if not location or last_status not in {200, 301, 302, 303, 307, 308}:
             break
         current = urllib.parse.urljoin(current, location)
+    h5_risk_url = extract_jd_h5_risk_url(current, last_raw)
     cookie_names = ",".join(
         sorted({item.name for item in session.cookie_jar if item.name})
     ) or "无"
-    raise RuntimeError(
+    err_msg = (
         "JD PT 刷新链未返回 pt_key/pt_pin；"
         f"last_status={last_status}；Cookie字段={cookie_names}"
     )
+    if h5_risk_url:
+        raise RuntimeError(err_msg, h5_risk_url)
+    raise RuntimeError(err_msg)
 
 
 def activate_jd_session(session: CookieOpener, pin: str = "") -> str:
