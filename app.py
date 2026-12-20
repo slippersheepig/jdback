@@ -1597,6 +1597,43 @@ def scripts_sync():
         return jsonify({"ok": False, "status": "error", "message": str(exc)}), 500
 
 
+@app.route("/api/scripts/purge-account", methods=["POST"])
+@require_token
+def scripts_purge_account():
+    body = request.get_json(silent=True) or {}
+    yyb_server_raw = str(body.get("yyb_server") or "").strip()
+    ref = str(body.get("ref") or "").strip()
+    if not ref:
+        return jsonify({"status": "error", "message": "缺少 ref 参数"}), 400
+    yyb_server = ""
+    if yyb_server_raw:
+        try:
+            yyb_server = normalize_yyb_server(yyb_server_raw)
+        except ValueError as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 400
+
+    # Evict any in-memory JD cookie / smart-channel cache belonging to this ref.
+    ck_removed = 0
+    ch_removed = 0
+    with _CK_CACHE_LOCK:
+        for k in [k for k in list(_CK_CACHE.keys()) if f"|{ref}|" in k]:
+            _CK_CACHE.pop(k, None)
+            ck_removed += 1
+        for k in [k for k in list(_CHANNEL_CACHE.keys()) if k.endswith(f"|{ref}")]:
+            _CHANNEL_CACHE.pop(k, None)
+            ch_removed += 1
+
+    dir_removed = False
+    if yyb_server:
+        dir_removed = script_runner.purge_account_state(yyb_server, ref)
+    return jsonify({
+        "ok": True,
+        "ck_cache_cleared": ck_removed,
+        "channel_cache_cleared": ch_removed,
+        "state_dir_removed": dir_removed,
+    }), 200
+
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "5000"))
     try:
