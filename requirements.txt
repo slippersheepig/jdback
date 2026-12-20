@@ -1,2 +1,6 @@
 flask
 waitress
+requests
+cryptography
+pycryptodome
+websocket-client
