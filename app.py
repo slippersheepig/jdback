@@ -17,6 +17,7 @@ import json
 import html
 import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -26,6 +27,12 @@ from http.cookiejar import CookieJar
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from flask import Flask, request, jsonify
+
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+import script_runner
 
 # ========== 环境变量配置 ==========
 
@@ -1520,12 +1527,86 @@ def jd_check():
         }), 200
 
 
+# ---- 微信小程序脚本执行器端点（形态 A2：供 yyb-go 定时调度器调用）----
+
+@app.route("/api/scripts/catalog", methods=["GET"])
+@require_token
+def scripts_catalog():
+    return jsonify(script_runner.get_catalog_status())
+
+
+@app.route("/api/scripts/run", methods=["POST"])
+@require_token
+def scripts_run():
+    body = request.get_json(silent=True) or {}
+    script_key = str(body.get("script_key") or "").strip().lower()
+    yyb_server_raw = str(body.get("yyb_server") or "").strip()
+    ref = str(body.get("ref") or "").strip()
+    timeout_raw = body.get("timeout")
+    api_token = (request.headers.get("X-YYB-API-Token") or body.get("api_token") or "").strip()
+
+    if not script_key:
+        return jsonify({"status": "error", "message": "缺少 script_key 参数"}), 400
+    if not yyb_server_raw:
+        return jsonify({"status": "error", "message": "缺少 yyb_server 参数"}), 400
+    if not ref:
+        return jsonify({"status": "error", "message": "缺少 ref 参数"}), 400
+
+    try:
+        yyb_server = normalize_yyb_server(yyb_server_raw)
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+
+    timeout_override = None
+    if timeout_raw not in (None, ""):
+        try:
+            timeout_override = int(timeout_raw)
+        except (TypeError, ValueError):
+            timeout_override = None
+
+    try:
+        result = script_runner.run_script(
+            script_key=script_key,
+            yyb_server=yyb_server,
+            ref=ref,
+            api_token=api_token,
+            timeout_override=timeout_override,
+        )
+        print(
+            f"[script-run] key={script_key} ref={ref[:10]} status={result.get('status')} "
+            f"exit={result.get('exit_code')} ms={result.get('duration_ms')}"
+        )
+        return jsonify(result), 200
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 200
+
+
+@app.route("/api/scripts/sync", methods=["POST"])
+@require_token
+def scripts_sync():
+    body = request.get_json(silent=True) or {}
+    keys = body.get("keys")
+    if keys is not None and not isinstance(keys, list):
+        return jsonify({"status": "error", "message": "keys 参数必须为数组"}), 400
+    try:
+        res = script_runner.sync_scripts_from_github(keys=keys)
+        return jsonify(res), 200
+    except Exception as exc:
+        return jsonify({"ok": False, "status": "error", "message": str(exc)}), 500
+
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "5000"))
     try:
+        threads = max(4, min(int(os.getenv("WAITRESS_THREADS", "8")), 32))
+    except ValueError:
+        threads = 8
+    try:
         from waitress import serve
-        print(f"jdback 服务启动 (waitress)，端口 {port}")
-        serve(app, host="0.0.0.0", port=port)
+        print(f"jdback 服务启动 (waitress, threads={threads})，端口 {port}")
+        serve(app, host="0.0.0.0", port=port, threads=threads)
     except ImportError:
         print(f"jdback 服务启动 (Flask dev)，端口 {port}")
         app.run(host="0.0.0.0", port=port)
