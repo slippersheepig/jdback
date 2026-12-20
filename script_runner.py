@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -630,3 +631,21 @@ def sync_scripts_from_github(keys: Optional[List[str]] = None) -> Dict[str, Any]
         "failed": failed_count,
         "results": results,
     }
+
+
+def purge_account_state(yyb_server: str, ref: str) -> bool:
+    """Remove the isolated per-account script state/cache directory on disk."""
+    yyb_clean = str(yyb_server or "").strip().rstrip("/")
+    ref_clean = str(ref or "").strip()
+    if not yyb_clean or not ref_clean:
+        return False
+    digest = hashlib.sha256(f"{yyb_clean}|{ref_clean}".encode("utf-8")).hexdigest()[:16]
+    target = os.path.abspath(os.path.join(STATE_ROOT_DIR, digest))
+    root_abs = os.path.abspath(STATE_ROOT_DIR)
+    # Guard against path traversal outside STATE_ROOT_DIR
+    if not target.startswith(root_abs + os.sep):
+        return False
+    if os.path.isdir(target):
+        shutil.rmtree(target, ignore_errors=True)
+        return True
+    return False
