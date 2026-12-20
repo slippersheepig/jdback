@@ -52,6 +52,7 @@ except ValueError:
     JD_REUSE_CACHE_SECONDS = 300
 
 JD_DEBUG = _env("JD_DEBUG", "0").lower() in {"1", "true", "yes", "on"}
+JD_SMART_CHANNEL = _env("JD_SMART_CHANNEL", "1").lower() in {"1", "true", "yes", "on"}
 ALLOW_INSECURE_YYB = _env("ALLOW_INSECURE_YYB", "0").lower() in {"1", "true", "yes", "on"}
 
 
@@ -73,9 +74,10 @@ UA_DEFAULT = (
     "Mobile/15E148 Safari/604.1"
 )
 
-# 内存级短时复用缓存（不落盘，仅防重复点击面板触发互踢）
+# 内存级短时复用缓存（不落盘，仅防重复点击面板触发互踢）与智能通道记忆
 _CK_CACHE_LOCK = threading.Lock()
 _CK_CACHE: Dict[str, Dict[str, Any]] = {}
+_CHANNEL_CACHE: Dict[str, str] = {}
 
 
 # ========== HTTP 工具 ==========
@@ -93,6 +95,9 @@ def _build_proxy_handler(proxy: str) -> Optional[urllib.request.BaseHandler]:
     if scheme not in {"http", "https"}:
         raise RuntimeError(f"JD_PROXY 仅支持 http:// 或 https:// 代理地址（当前：{scheme or '空'}）")
     return urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class CookieOpener:
@@ -191,37 +196,41 @@ def request_text(
     data: Any = None,
     opener: Optional[CookieOpener] = None,
     json_body: bool = True,
+    timeout: Optional[int] = None,
 ) -> Tuple[int, Dict[str, str], str]:
     request_headers = dict(headers or {})
-    if "User-Agent" not in request_headers:
+    if not any(k.lower() == "user-agent" for k in request_headers):
         request_headers["User-Agent"] = UA_DEFAULT
     body = None
     if data is not None:
         if json_body:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-            request_headers.setdefault("Content-Type", "application/json")
+            if not any(k.lower() == "content-type" for k in request_headers):
+                request_headers["Content-Type"] = "application/json"
         else:
             body = data.encode("utf-8") if isinstance(data, str) else data
-    request = urllib.request.Request(
+    req = urllib.request.Request(
         url,
         data=body,
         headers=request_headers,
         method=method.upper(),
     )
+    req_timeout = timeout or REQUEST_TIMEOUT
     try:
         response = (
-            opener.open(request, timeout=REQUEST_TIMEOUT)
+            opener.open(req, timeout=req_timeout)
             if opener is not None
-            else urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT)
+            else _DIRECT_OPENER.open(req, timeout=req_timeout)
         )
         with response as resp:
+            status_code = int(getattr(resp, "status", 200))
             set_cookies = resp.headers.get_all("Set-Cookie") or []
-            if opener is not None:
+            if opener is not None and 200 <= status_code < 400:
                 if hasattr(opener, "last_set_cookies") and set_cookies:
                     opener.last_set_cookies.extend(str(item) for item in set_cookies)
                 if hasattr(opener, "cookie_jar"):
                     try:
-                        opener.cookie_jar.extract_cookies(resp, request)
+                        opener.cookie_jar.extract_cookies(resp, req)
                     except Exception:
                         pass
             response_headers: Dict[str, str] = {}
@@ -231,28 +240,31 @@ def request_text(
                 else:
                     response_headers[header_name] = str(header_value)
             return (
-                int(getattr(resp, "status", 200)),
+                status_code,
                 response_headers,
                 resp.read().decode("utf-8", "replace"),
             )
     except urllib.error.HTTPError as exc:
-        set_cookies = exc.headers.get_all("Set-Cookie") or [] if exc.headers else []
-        if opener is not None:
+        status_code = int(exc.code)
+        # 仅在 2xx/3xx（如 302 跳转下发 pt_key）时提取 Set-Cookie；严禁接受 HTTP >= 400 错误页下发的 Cookie
+        if opener is not None and 200 <= status_code < 400:
+            set_cookies = exc.headers.get_all("Set-Cookie") or [] if exc.headers else []
             if hasattr(opener, "last_set_cookies") and set_cookies:
                 opener.last_set_cookies.extend(str(item) for item in set_cookies)
             if hasattr(opener, "cookie_jar"):
                 try:
-                    opener.cookie_jar.extract_cookies(exc, request)
+                    opener.cookie_jar.extract_cookies(exc, req)
                 except Exception:
                     pass
-        response_headers: Dict[str, str] = {}
-        for header_name, header_value in exc.headers.items():
-            if header_name.lower() == "set-cookie" and header_name in response_headers:
-                response_headers[header_name] += "; " + str(header_value)
-            else:
-                response_headers[header_name] = str(header_value)
+        response_headers = {}
+        if exc.headers:
+            for header_name, header_value in exc.headers.items():
+                if header_name.lower() == "set-cookie" and header_name in response_headers:
+                    response_headers[header_name] += "; " + str(header_value)
+                else:
+                    response_headers[header_name] = str(header_value)
         return (
-            int(exc.code),
+            status_code,
             response_headers,
             exc.read().decode("utf-8", "replace"),
         )
@@ -320,7 +332,7 @@ def request_json(
     token = api_token or YYB_API_TOKEN
     if token and yyb_server and url.startswith(yyb_server):
         merged_headers.setdefault("Authorization", f"Bearer {token}")
-    status, _headers, raw = request_text(method, url, merged_headers, data, opener)
+    status, resp_headers, raw = request_text(method, url, merged_headers, data, opener)
     payload = parse_jsonish(raw)
     if status < 200 or status >= 300:
         message = response_message(payload)
@@ -336,6 +348,14 @@ def request_json(
             )
             detail_part = f"（{detail_m.group(1).strip()}）" if detail_m and detail_m.group(1).strip() else ""
             message = f"应用宝账号登录缓存已过期，请打开 /scan 重新扫码{detail_part}"
+        elif status == 429:
+            retry_after = ""
+            for hk, hv in (resp_headers or {}).items():
+                if str(hk).lower() == "retry-after" and str(hv).strip():
+                    retry_after = str(hv).strip()
+                    break
+            if retry_after and "retry-after" not in message.lower() and "retry after" not in message.lower():
+                message = f"{message}（Retry-After={retry_after}s）" if message else f"请求过于频繁（Retry-After={retry_after}s）"
         suffix = f"：{message}" if message else ""
         raise RuntimeError(
             f"HTTP {status} {method.upper()} {redact_url(url)}{suffix}"
@@ -345,6 +365,37 @@ def request_json(
             f"接口未返回 JSON：{method.upper()} {redact_url(url)}"
         )
     return payload
+
+
+def is_non_retryable_yyb_error(err_text: str) -> bool:
+    """识别应用宝服务端的不可重试错误（过期 409 / 鉴权 401 / 策略拦截 403 / 账号不存在 404 / 突发节流 429），避免回退通道放大请求风暴。"""
+    text = str(err_text or "")
+    lower = text.lower()
+    if (
+        "登录缓存已过期" in text
+        or "login_buffer expired" in lower
+        or "burst limit exceeded" in lower
+        or "account not found" in lower
+    ):
+        return True
+    if any(p in lower for p in ("/wxapp/", "/wx/h5code", "/wx/code", "h5 oauth 取码失败")):
+        if any(code in text for code in ("HTTP 401", "HTTP 403", "HTTP 404", "HTTP 409", "HTTP 429")):
+            return True
+    return False
+
+
+class RiskChallengeError(RuntimeError):
+    def __init__(self, message: str, risk_url: str = ""):
+        clean_risk = str(risk_url or "").strip()
+        if clean_risk:
+            super().__init__(message, clean_risk)
+        else:
+            super().__init__(message)
+        self.message = str(message or "")
+        self.risk_url = clean_risk
+
+    def __str__(self) -> str:
+        return self.message
 
 
 def unwrap_service_payload(payload: Any) -> Dict[str, Any]:
@@ -658,14 +709,17 @@ def check_jd_cookie_alive(cookie: str) -> Optional[bool]:
         "User-Agent": UA_WX_WEBVIEW,
         "Cookie": pure,
         "Accept": "application/json,text/plain,*/*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
         "Referer": "https://home.m.jd.com/myJd/newhome.action",
     }
+    check_timeout = min(REQUEST_TIMEOUT, 15)
     try:
         status, _hdrs, raw = request_text(
             "GET",
             "https://plogin.m.jd.com/cgi-bin/ml/islogin",
             headers=headers,
             opener=opener,
+            timeout=check_timeout,
         )
         if status == 200:
             data = parse_jsonish(raw)
@@ -673,6 +727,24 @@ def check_jd_cookie_alive(cookie: str) -> Optional[bool]:
             if val == "1":
                 return True
             if val == "0":
+                return False
+    except Exception:
+        pass
+
+    try:
+        status, _hdrs, raw = request_text(
+            "GET",
+            "https://me-api.jd.com/user_new/info/GetJDUserInfoUnion",
+            headers=headers,
+            opener=opener,
+            timeout=check_timeout,
+        )
+        if status == 200:
+            data = parse_jsonish(raw)
+            retcode = str(data.get("retcode", "")).strip()
+            if retcode == "0":
+                return True
+            if retcode == "1001":
                 return False
     except Exception:
         pass
@@ -749,11 +821,11 @@ def call_login_lt(
     status, response_headers, raw = request_text(
         "GET", url, headers=login_headers(active_app_id), opener=opener,
     )
+    if status < 200 or status >= 400:
+        raise RuntimeError(f"login_lt HTTP {status}")
     header_cookie = cookie_from_headers(response_headers)
     if header_cookie:
         opener.last_response_cookie = header_cookie
-    if status < 200 or status >= 400:
-        raise RuntimeError(f"login_lt HTTP {status}")
     return parse_jsonish(raw)
 
 
@@ -795,6 +867,8 @@ def follow_server_refresh(
         status, response_headers, _raw = request_text(
             "GET", current, headers=headers, opener=opener,
         )
+        if status < 200 or status >= 400:
+            break
         result = normalize_pt_cookie(opener.cookie_jar)
         if not result:
             result = cookie_from_headers(response_headers)
@@ -858,7 +932,7 @@ def get_yyb_h5_code(
                 last_err = exc
                 err_text = str(exc)
                 err_lower = err_text.lower()
-                if "HTTP 404" in err_text:
+                if "HTTP 404" in err_text and "account not found" not in err_lower:
                     continue
                 should_try_base = (
                     try_scope != "snsapi_base"
@@ -867,11 +941,7 @@ def get_yyb_h5_code(
                         or "business code=" in err_lower
                         or "未返回有效一次性 code" in err_text
                     )
-                    and "login_buffer expired" not in err_lower
-                    and "登录缓存已过期" not in err_text
-                    and "HTTP 409" not in err_text
-                    and "HTTP 401" not in err_text
-                    and "HTTP 403" not in err_text
+                    and not is_non_retryable_yyb_error(err_text)
                 )
                 if not should_try_base:
                     raise RuntimeError(f"H5 OAuth 取码失败：{exc}") from exc
@@ -1004,6 +1074,8 @@ def exchange_pt_cookie(
         if JD_DEBUG:
             hop_path = urllib.parse.urlparse(current).path
             _diag(f"  PT跳转[{hop}] {hop_path} -> HTTP {last_status}")
+        if last_status < 200 or last_status >= 400:
+            break
         cookie = normalize_pt_cookie(session.cookie_jar)
         if not cookie:
             cookie = cookie_from_headers(response_headers)
@@ -1030,7 +1102,7 @@ def exchange_pt_cookie(
         f"last_status={last_status}；Cookie字段={cookie_names}"
     )
     if h5_risk_url:
-        raise RuntimeError(err_msg, h5_risk_url)
+        raise RiskChallengeError(err_msg, h5_risk_url)
     raise RuntimeError(err_msg)
 
 
@@ -1054,7 +1126,9 @@ def activate_jd_session(session: CookieOpener, pin: str = "") -> str:
             try:
                 status, resp_headers, raw = request_text("GET", current, headers=headers, opener=session)
             except Exception as e:
-                _diag(f"activate_jd_session 请求异常 [{hop}] {current}: {e}")
+                _diag(f"activate_jd_session 请求异常 [{hop}] {redact_url(current)}: {e}")
+                break
+            if status < 200 or status >= 400:
                 break
             ck = normalize_pt_cookie(session.cookie_jar, fallback_pin=pin)
             if not ck:
@@ -1062,7 +1136,7 @@ def activate_jd_session(session: CookieOpener, pin: str = "") -> str:
             if not ck:
                 ck = normalize_pt_cookie(raw, fallback_pin=pin)
             if ck:
-                _diag(f"activate_jd_session 成功于 [{hop}] {current} 获取到 pt_key")
+                _diag(f"activate_jd_session 成功于 [{hop}] {redact_url(current)} 获取到 pt_key")
                 return ck
             location = resp_headers.get("Location") or resp_headers.get("location") or ""
             if not location and status == 200:
@@ -1101,12 +1175,7 @@ def attempt_code_login(
         first_acrj = nested_string(info, ("ACRJUrl", "acrjUrl"))
     except Exception as exc:
         err_text = str(exc)
-        if (
-            not full
-            or "登录缓存已过期" in err_text
-            or "login_buffer expired" in err_text
-            or "HTTP 401" in err_text
-        ):
+        if not full or is_non_retryable_yyb_error(err_text):
             raise
         wxapp_error = err_text
         _diag(f"[{label}] ⚠️ 小程序通道异常（{wxapp_error}），直接尝试 H5 PT OAuth(1254) 兜底")
@@ -1136,7 +1205,9 @@ def attempt_code_login(
         if not full:
             risk_url = first_acrj or nested_string(login_info(payload), ("ACRJUrl", "acrjUrl"))
             msg = response_message(payload) or "code-only 未下发 pt_key"
-            raise RuntimeError(msg, risk_url if risk_url else None) if risk_url else RuntimeError(msg)
+            if risk_url:
+                raise RiskChallengeError(msg, risk_url)
+            raise RuntimeError(msg)
 
         # full=True 阶段：如果已建立会话但首次全参数调用仍未签发 pt_key，尝试会话激活及 H5 PT OAuth(1254)
         activated = activate_jd_session(session, pin=pin)
@@ -1151,7 +1222,14 @@ def attempt_code_login(
         if pt_cookie:
             _diag(f"[{label}] ✅ H5 PT OAuth(1254) 链拿到 pt_key，总用时{time.monotonic()-t0:.1f}s")
             return pt_cookie, None, pt_meta
+    except RiskChallengeError as exc:
+        if exc.risk_url:
+            raise
+        exchange_error = str(exc)
+        _diag(f"[{label}] ⚠️ H5 PT OAuth(1254) 链跳过：{exchange_error}")
     except Exception as exc:
+        if is_non_retryable_yyb_error(str(exc)):
+            raise
         exchange_error = str(exc)
         _diag(f"[{label}] ⚠️ H5 PT OAuth(1254) 链跳过：{exchange_error}")
 
@@ -1173,12 +1251,19 @@ def attempt_code_login(
         detail.append("H5 OAuth=" + exchange_error)
     suffix = "；" + "；".join(detail) if detail else ""
     base_err = message or "京东未下发有效 pt_key/pt_pin"
-    raise RuntimeError(
-        base_err + suffix,
-        risk_url if risk_url else None,
-    ) if risk_url else RuntimeError(
-        base_err + suffix
-    )
+    if risk_url:
+        raise RiskChallengeError(base_err + suffix, risk_url)
+    raise RuntimeError(base_err + suffix)
+
+
+def _remember_channel(channel_key: str, meta: Dict[str, Any]) -> None:
+    ch = str((meta or {}).get("channel") or "").strip()
+    if not channel_key or not ch:
+        return
+    with _CK_CACHE_LOCK:
+        if len(_CHANNEL_CACHE) >= 2048 and channel_key not in _CHANNEL_CACHE:
+            _CHANNEL_CACHE.clear()
+        _CHANNEL_CACHE[channel_key] = ch
 
 
 def login_via_code(
@@ -1187,17 +1272,62 @@ def login_via_code(
     app_id: Optional[str] = None,
     api_token: str = "",
 ) -> Tuple[str, Optional[str], Dict[str, Any]]:
-    """支持 auto/code/full/h5 模式。auto 模式优先 code-only，失败后继承会话回退 full + activate + H5 OAuth(1254)。"""
+    """支持 auto/code/full/h5 模式。auto 模式支持智能通道记忆，失败后继承会话回退 full + activate + H5 OAuth(1254)。"""
     mode = JD_LOGIN_MODE if JD_LOGIN_MODE in {"auto", "code", "full", "h5"} else "auto"
+    channel_key = f"{yyb_server}|{ref}"
     if mode == "h5":
         pt_cookie, pt_meta = exchange_pt_cookie(yyb_server, ref, api_token=api_token)
+        _remember_channel(channel_key, pt_meta)
         return normalize_pt_cookie(pt_cookie), None, pt_meta
 
     session = CookieOpener(proxy=JD_PROXY)
     if mode == "code":
-        return attempt_code_login(yyb_server, ref, full=False, app_id=app_id, api_token=api_token, existing_session=session)
+        ck, r_url, meta = attempt_code_login(
+            yyb_server, ref, full=False, app_id=app_id, api_token=api_token, existing_session=session
+        )
+        _remember_channel(channel_key, meta)
+        return ck, r_url, meta
     if mode == "full":
-        return attempt_code_login(yyb_server, ref, full=True, app_id=app_id, api_token=api_token, existing_session=session)
+        ck, r_url, meta = attempt_code_login(
+            yyb_server, ref, full=True, app_id=app_id, api_token=api_token, existing_session=session
+        )
+        _remember_channel(channel_key, meta)
+        return ck, r_url, meta
+
+    with _CK_CACHE_LOCK:
+        last_channel = _CHANNEL_CACHE.get(channel_key, "") if JD_SMART_CHANNEL else ""
+
+    if JD_SMART_CHANNEL and last_channel == "h5_oauth_1254":
+        try:
+            _diag("上次成功通道为 h5_oauth_1254，优先直连 H5 OAuth(1254)")
+            pt_cookie, pt_meta = exchange_pt_cookie(yyb_server, ref, api_token=api_token)
+            _remember_channel(channel_key, pt_meta)
+            return normalize_pt_cookie(pt_cookie), None, pt_meta
+        except RiskChallengeError as h5_risk:
+            if h5_risk.risk_url:
+                raise
+            _diag(f"优先 H5 OAuth(1254) 未拿到 pt_key（{h5_risk}），回退小程序全参数通道重试")
+        except Exception as h5_error:
+            if is_non_retryable_yyb_error(str(h5_error)):
+                raise
+            _diag(f"优先 H5 OAuth(1254) 未成功（{h5_error}），回退小程序全参数通道重试")
+        ck, r_url, meta = attempt_code_login(
+            yyb_server, ref, full=True, app_id=app_id, api_token=api_token, existing_session=session
+        )
+        _remember_channel(channel_key, meta)
+        return ck, r_url, meta
+
+    if JD_SMART_CHANNEL and last_channel in {
+        "login_lt_full",
+        "acrj_refresh_full",
+        "activate_jd_session",
+    }:
+        _diag(f"上次成功通道为 {last_channel}，跳过 code-only 直接执行全参数/兜底登录")
+        ck, r_url, meta = attempt_code_login(
+            yyb_server, ref, full=True, app_id=app_id, api_token=api_token, existing_session=session
+        )
+        _remember_channel(channel_key, meta)
+        return ck, r_url, meta
 
     first_risk_url: Optional[str] = None
     try:
@@ -1205,25 +1335,33 @@ def login_via_code(
             yyb_server, ref, full=False, app_id=app_id, api_token=api_token, existing_session=session
         )
         if normalize_pt_cookie(cookie):
+            _remember_channel(channel_key, meta)
             return normalize_pt_cookie(cookie), risk_url, meta
         if risk_url and str(risk_url).strip():
             first_risk_url = str(risk_url).strip()
     except Exception as code_error:
         err_msg = str(code_error)
-        if "登录缓存已过期" in err_msg or "login_buffer expired" in err_msg:
+        if is_non_retryable_yyb_error(err_msg):
             raise
-        if len(getattr(code_error, "args", ())) > 1 and code_error.args[1]:
+        if isinstance(code_error, RiskChallengeError) and code_error.risk_url:
+            first_risk_url = code_error.risk_url
+        elif len(getattr(code_error, "args", ())) > 1 and code_error.args[1]:
             first_risk_url = str(code_error.args[1]).strip()
         _diag(f"code-only 静默登录未拿到 pt_key（{err_msg}），自动继承会话改用全参数新 code 重试")
 
     # 静默登录未拿到 pt_key，自动改用全参数（含 userInfo、signature、encryptedData）重试，并继承会话
     try:
-        return attempt_code_login(
+        ck, r_url, meta = attempt_code_login(
             yyb_server, ref, full=True, app_id=app_id, api_token=api_token, existing_session=session
         )
+        _remember_channel(channel_key, meta)
+        return ck, r_url, meta
     except RuntimeError as full_error:
-        if first_risk_url and (len(full_error.args) < 2 or not full_error.args[1]):
-            raise RuntimeError(full_error.args[0], first_risk_url) from full_error
+        full_risk = getattr(full_error, "risk_url", "") or (
+            str(full_error.args[1]).strip() if len(full_error.args) > 1 and full_error.args[1] else ""
+        )
+        if first_risk_url and not full_risk:
+            raise RiskChallengeError(str(full_error), first_risk_url) from full_error
         raise
 
 
@@ -1336,9 +1474,9 @@ def jd_check():
         }), 200
     except RuntimeError as exc:
         exc_args = exc.args
-        risk_url = None
+        risk_url = getattr(exc, "risk_url", "") or ""
         message = str(exc)
-        if len(exc_args) > 1 and exc_args[1]:
+        if not risk_url and len(exc_args) > 1 and exc_args[1]:
             risk_url = str(exc_args[1]).strip()
         # 仅当真正拿到了非空的 risk_url 时才返回 status: "risk"
         if risk_url:
@@ -1349,7 +1487,7 @@ def jd_check():
                 "message": message,
                 "pt_pin": "",
             })
-        if "登录缓存已过期" in message or "login_buffer expired" in message:
+        if "登录缓存已过期" in message or "login_buffer expired" in message.lower():
             return jsonify({
                 "status": "error",
                 "jd_cookie": "",
@@ -1357,6 +1495,14 @@ def jd_check():
                 "message": "应用宝账号登录缓存已过期，请重新扫码",
                 "pt_pin": "",
             }), 409
+        if "HTTP 429" in message or "burst limit exceeded" in message.lower():
+            return jsonify({
+                "status": "error",
+                "jd_cookie": "",
+                "risk_url": "",
+                "message": "应用宝服务端取码请求过于频繁（触发窗口突发节流），请稍后再试",
+                "pt_pin": "",
+            }), 429
         return jsonify({
             "status": "error",
             "jd_cookie": "",
