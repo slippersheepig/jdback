@@ -5,8 +5,10 @@ jdback script_runner — Isolated Python runner for whitelisted WeChat MiniProgr
 sourced from lcmovie/YYB-GO-Script-i.
 
 Features:
-  - Strict 9-script whitelist (no arbitrary file execution).
-  - Per-account isolated working directory & state cache directories (WorkBuddy, Xiaomi, etc.).
+  - Strict 10-script whitelist (no arbitrary file execution).
+  - Per-account isolated working directory & state cache directories (WorkBuddy, Xiaomi, txbbs, lxxf, etc.),
+    staging both the executable script and notify.py shim inside the account's writable cwd so __file__-relative
+    cache writes never touch read-only /app/scripts or leak across users.
   - Qinglong notify.py capture shim (captures structured summaries without external spam).
   - Strips ambient proxy & third-party push env vars so callbacks to yyb_server stay direct
     and notifications stay strictly inside YYB's per-user WxPusher digest.
@@ -71,12 +73,13 @@ STATE_ROOT_DIR = _pick_writable_dir(
 )
 
 try:
-    MAX_CONCURRENCY = max(1, min(int(os.getenv("SCRIPT_MAX_CONCURRENCY") or "2"), 6))
+    MAX_CONCURRENCY = max(1, min(int(os.getenv("SCRIPT_MAX_CONCURRENCY") or "3"), 8))
 except ValueError:
-    MAX_CONCURRENCY = 2
+    MAX_CONCURRENCY = 3
 
 _RUN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENCY)
 _SYNC_LOCK = threading.Lock()
+_LXXF_BANK_LOCK = threading.Lock()
 
 # Strict whitelist matching yyb_go/internal/httpapi/scripts.go 1:1
 SCRIPT_CATALOG: Dict[str, Dict[str, Any]] = {
@@ -161,6 +164,15 @@ SCRIPT_CATALOG: Dict[str, Dict[str, Any]] = {
         "deps": ["requests"],
         "requires_phone": False,
     },
+    "lxxf": {
+        "key": "lxxf",
+        "filename": "lxxf.py",
+        "name": "乐学先锋领鸡蛋",
+        "app_id": "wx6a227859dbec4a88",
+        "timeout": 2100,
+        "deps": [],
+        "requires_phone": False,
+    },
 }
 
 _STRIPPED_ENV_KEYS = {
@@ -173,13 +185,17 @@ _STRIPPED_ENV_KEYS = {
     "all_proxy",
     # Prevent scripts from firing rogue external push notifications
     "BARK_PUSH",
+    "BARK_URL",
     "PUSH_PLUS_TOKEN",
     "PLUSPLUS_TOKEN",
     "PUSH_KEY",
     "SERVERPUSHKEY",
+    "SERVERCHAN_SCKEY",
     "QYWX_KEY",
     "QYWX_TOKEN",
     "QYWX_AM",
+    "QYWX_WEBHOOK_URL",
+    "WEWORK_WEBHOOK_URL",
     "TG_BOT_TOKEN",
     "TG_USER_ID",
     "DD_BOT_TOKEN",
@@ -282,10 +298,94 @@ def _account_state_dirs(yyb_server: str, ref: str) -> Dict[str, str]:
         "wb_cache": os.path.join(root, "workbuddy_cache"),
         "wb_state": os.path.join(root, "workbuddy_state"),
         "mi_cache": os.path.join(root, "mi_community_sessions.json"),
+        "txbbs_cache": os.path.join(root, "wxzftxbbs_account_info.json"),
+        "lxxf_tokens": os.path.join(root, "lxxf_tokens.json"),
     }
     for k in ("root", "cwd", "wb_cache", "wb_state"):
         os.makedirs(dirs[k], exist_ok=True)
     return dirs
+
+
+def _sync_file_if_changed(src_path: str, dst_path: str) -> str:
+    """Atomically stage src_path into writable dst_path whenever missing or bytes differ."""
+    with open(src_path, "rb") as fh:
+        src_bytes = fh.read()
+    if os.path.isfile(dst_path):
+        try:
+            with open(dst_path, "rb") as fh:
+                if fh.read() == src_bytes:
+                    return dst_path
+        except Exception:
+            pass
+    tmp_dst = f"{dst_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp_dst, "wb") as fh:
+        fh.write(src_bytes)
+    os.replace(tmp_dst, dst_path)
+    return dst_path
+
+
+def _read_answer_bank_days(path: str) -> Dict[str, Dict[str, Any]]:
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    days = raw.get("days")
+    if isinstance(days, dict):
+        for day, entries in days.items():
+            if isinstance(entries, dict):
+                clean_entries: Dict[str, Any] = {}
+                for qid, val in entries.items():
+                    if isinstance(val, dict) and val.get("a"):
+                        clean_entries[str(qid)] = dict(val)
+                if clean_entries:
+                    out[str(day)] = clean_entries
+    legacy = {str(k): {"a": v, "t": "", "ts": 0} for k, v in raw.items() if k != "days" and isinstance(v, str) and v}
+    if legacy:
+        lg_bucket = out.setdefault("legacy", {})
+        for k, v in legacy.items():
+            lg_bucket.setdefault(k, v)
+    return out
+
+
+def _seed_lxxf_local_answer_bank(shared_bank_path: str, local_bank_path: str) -> None:
+    """Copy shared daily quiz answer bank into the account's cwd before lxxf.py starts."""
+    with _LXXF_BANK_LOCK:
+        if os.path.isfile(shared_bank_path):
+            _sync_file_if_changed(shared_bank_path, local_bank_path)
+
+
+def _merge_lxxf_local_answer_bank(shared_bank_path: str, local_bank_path: str) -> None:
+    """Atomically merge newly discovered quiz answers from account cwd back into shared bank."""
+    if not os.path.isfile(local_bank_path):
+        return
+    with _LXXF_BANK_LOCK:
+        merged_days = _read_answer_bank_days(shared_bank_path)
+        local_days = _read_answer_bank_days(local_bank_path)
+        if not local_days:
+            return
+        changed = False
+        for day, entries in local_days.items():
+            bucket = merged_days.setdefault(day, {})
+            for qid, ent in entries.items():
+                prev = bucket.get(qid)
+                prev_ts = int(prev.get("ts") or 0) if isinstance(prev, dict) else -1
+                new_ts = int(ent.get("ts") or 0)
+                if prev is None or new_ts >= prev_ts and prev != ent:
+                    bucket[qid] = ent
+                    changed = True
+        if not changed and os.path.isfile(shared_bank_path):
+            return
+        os.makedirs(os.path.dirname(shared_bank_path), exist_ok=True)
+        tmp_path = f"{shared_bank_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump({"days": merged_days}, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp_path, shared_bank_path)
 
 
 def _read_captured_notifications(capture_path: str) -> List[Dict[str, str]]:
@@ -333,6 +433,10 @@ _SUMMARY_KEYWORDS = (
     "提现",
     "立减金",
     "免费额度",
+    "鸡蛋",
+    "喂食",
+    "答题",
+    "通关",
     "抽奖",
     "领取",
     "任务",
@@ -380,6 +484,10 @@ _SUCCESS_HINT_PATTERNS = (
     "金币",
     "余额",
     "提现免费额度",
+    "提现免费券",
+    "鸡蛋",
+    "答题通关",
+    "喂食",
     "✅",
 )
 
@@ -417,9 +525,14 @@ def _extract_summary_and_status(
     # Pick concise summary lines
     summary_lines: List[str] = []
     if combined_notify:
-        for ln in combined_notify.splitlines():
-            ln = ln.strip()
-            if not ln or set(ln) <= set("=-─═*_· "):
+        raw_notify_lines = [ln.strip() for ln in combined_notify.splitlines() if ln.strip()]
+        has_single_egg_line = any(ln.startswith("鸡蛋：") for ln in raw_notify_lines)
+        for ln in raw_notify_lines:
+            if set(ln) <= set("=-─═*_· "):
+                continue
+            if ln.startswith(("作者：", "—— 账号", "账号统计：")):
+                continue
+            if has_single_egg_line and ln.startswith("合计鸡蛋："):
                 continue
             summary_lines.append(ln)
     else:
@@ -487,9 +600,20 @@ def run_script(
 
     timeout_sec = int(meta["timeout"])
     if timeout_override and timeout_override > 0:
-        timeout_sec = max(30, min(int(timeout_override), 600))
+        timeout_sec = max(30, min(int(timeout_override), 2400))
 
     dirs = _account_state_dirs(yyb_server, ref)
+    # Stage executable script + notify.py shim inside account's writable cwd so any script
+    # using os.path.dirname(__file__) (including upstream GitHub synced scripts) writes into
+    # per-account writable storage instead of read-only /app/scripts, and finds local notify.py.
+    staged_script_path = _sync_file_if_changed(
+        script_path,
+        os.path.join(dirs["cwd"], os.path.basename(script_path)),
+    )
+    shim_notify_src = os.path.join(SHIM_DIR, "notify.py")
+    if os.path.isfile(shim_notify_src):
+        _sync_file_if_changed(shim_notify_src, os.path.join(dirs["cwd"], "notify.py"))
+
     started_at = int(time.time())
     t0 = time.monotonic()
 
@@ -518,6 +642,16 @@ def run_script(
     env["MI_COMMUNITY_CACHE"] = dirs["mi_cache"]
     env["MI_COMMUNITY_NOTIFY"] = "1"
     env["LY_NOTIFY"] = "1"
+    env["TXBBS_ACCOUNT_FILE"] = dirs["txbbs_cache"]
+    env["LXXF_TOKEN_CACHE"] = dirs["lxxf_tokens"]
+    shared_lxxf_bank = os.path.join(STATE_ROOT_DIR, "shared_lxxf_answer_bank.json")
+    local_lxxf_bank = os.path.join(dirs["cwd"], ".lxxf_answer_bank.json")
+    env["LXXF_ANSWER_BANK"] = local_lxxf_bank
+    lxxf_main_env = (os.getenv("YYB_LXXF_MAIN_REF") or os.getenv("LXXF_MAIN_REF") or "").strip()
+    if lxxf_main_env:
+        env["LXXF_MAIN_REF"] = lxxf_main_env
+    if script_key == "lxxf":
+        _seed_lxxf_local_answer_bank(shared_lxxf_bank, local_lxxf_bank)
 
     stdout_text = ""
     exit_code = -1
@@ -526,7 +660,7 @@ def run_script(
     try:
         with _RUN_SEMAPHORE:
             proc = subprocess.run(
-                [sys.executable, script_path],
+                [sys.executable, staged_script_path],
                 cwd=dirs["cwd"],
                 env=env,
                 stdout=subprocess.PIPE,
@@ -546,6 +680,11 @@ def run_script(
             else str(raw_out)
         )
     finally:
+        if script_key == "lxxf":
+            try:
+                _merge_lxxf_local_answer_bank(shared_lxxf_bank, local_lxxf_bank)
+            except Exception:
+                pass
         notifications = _read_captured_notifications(capture_path)
         try:
             os.remove(capture_path)
